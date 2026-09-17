@@ -1,0 +1,642 @@
+import streamlit as st
+import pandas as pd
+import json
+import os
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+# ─── Page Config ──────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Player Tracker",
+    page_icon="🏀",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ─── Files ────────────────────────────────────────────────────────────────────
+GAMES_FILE   = "games.json"
+ROSTER_FILE  = "roster.json"
+RATINGS_FILE = "player_ratings.json"  # {player: [{game_idx, effort, behaviour, notes}]}
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+def load_json(path, default):
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return default
+
+def save_json(path, data):
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2, default=str)
+
+# ─── Advanced stat calculations ───────────────────────────────────────────────
+def calc_advanced(t, team_pts, team_poss, mins_played):
+    """
+    t             — player totals dict (MIN, PTS, FGA, FTA, REB_OFF, REB_DEF, AST, TO, STL, BLK, PF)
+    team_pts      — team points for this game
+    team_poss     — team possessions for this game
+    mins_played   — game length in minutes
+    """
+    min_  = t.get("MIN", 0)
+    pts   = t.get("PTS", 0)
+    fga   = t.get("FGA", 0)
+    fta   = t.get("FTA", 0)
+    rebo  = t.get("REB_OFF", 0)
+    rebd  = t.get("REB_DEF", 0)
+    reb   = t.get("REB", rebo + rebd)
+    ast   = t.get("AST", 0)
+    to    = t.get("TO", 0)
+    stl   = t.get("STL", 0)
+    blk   = t.get("BLK", 0)
+    pf    = t.get("PF", 0)
+
+    # Per-36 (scale to 36 mins of play)
+    scale = (36 / min_) if min_ > 0 else 0
+    pts36  = round(pts  * scale, 1)
+    reb36  = round(reb  * scale, 1)
+    ast36  = round(ast  * scale, 1)
+    stl36  = round(stl  * scale, 1)
+    blk36  = round(blk  * scale, 1)
+    to36   = round(to   * scale, 1)
+
+    # True Shooting % — TS% = PTS / (2 * (FGA + 0.44 * FTA))
+    ts_denom = 2 * (fga + 0.44 * fta)
+    ts_pct = round((pts / ts_denom) * 100, 1) if ts_denom > 0 else 0.0
+
+    # AST/TO ratio
+    ast_to = round(ast / to, 2) if to > 0 else None
+
+    # Stock (defensive impact)
+    stock = stl + blk
+
+    # Simple efficiency: PTS + REB + AST + STL + BLK - TO - PF
+    efficiency = pts + reb + ast + stl + blk - to - pf
+
+    # Usage rate (approx): player possessions used / team possessions
+    # player poss ≈ FGA + TO + 0.44*FTA
+    player_poss = fga + to + 0.44 * fta
+    usage = round((player_poss / team_poss) * 100, 1) if team_poss > 0 else 0.0
+
+    # Minutes %
+    min_pct = round((min_ / (mins_played * 5)) * 100, 1) if mins_played > 0 else 0.0
+
+    return {
+        "MIN": min_, "PTS": pts, "REB": reb, "REB_OFF": rebo, "REB_DEF": rebd,
+        "AST": ast, "TO": to, "STL": stl, "BLK": blk, "PF": pf,
+        "FGA": fga, "FTA": fta,
+        # advanced
+        "PTS_36": pts36, "REB_36": reb36, "AST_36": ast36,
+        "STL_36": stl36, "BLK_36": blk36, "TO_36": to36,
+        "TS_PCT": ts_pct,
+        "AST_TO": ast_to,
+        "STOCK": stock,
+        "EFF": efficiency,
+        "USAGE": usage,
+        "MIN_PCT": min_pct,
+    }
+
+# ─── Design tokens ────────────────────────────────────────────────────────────
+GOLD   = "#f0a500"
+WHITE  = "#e8e4dc"
+GREY   = "#888888"
+DARK   = "#13131f"
+DARKER = "#0d0d1a"
+GRID   = "#1e1e2e"
+RED    = "#e05555"
+GREEN  = "#5dba5d"
+BLUE   = "#4a8fff"
+PURPLE = "#9b6dff"
+TEAL   = "#3dd6c8"
+
+# ─── CSS ──────────────────────────────────────────────────────────────────────
+st.markdown(f"""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Barlow:wght@300;400;500;600;700&display=swap');
+*, body, [class*="css"] {{ font-family: 'Barlow', sans-serif; }}
+.stApp {{ background: {DARKER}; color: {WHITE}; }}
+
+.page-title {{
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 44px; letter-spacing: 5px; color: {WHITE}; line-height: 1; margin-bottom: 0;
+}}
+.page-sub {{
+    font-size: 11px; letter-spacing: 3px; color: {GREY};
+    text-transform: uppercase; margin-top: 2px; margin-bottom: 24px;
+}}
+.sec {{
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 18px; letter-spacing: 3px; color: {GOLD};
+    margin-bottom: 10px; margin-top: 6px;
+}}
+
+/* Player card in overview grid */
+.p-card {{
+    background: {DARK};
+    border: 1px solid {GRID};
+    border-radius: 6px;
+    padding: 18px 20px;
+    cursor: pointer;
+    transition: border-color 0.15s;
+    height: 100%;
+}}
+.p-card:hover {{ border-color: {GOLD}; }}
+.p-card-num {{
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 36px; color: {GOLD}; line-height: 1;
+}}
+.p-card-name {{
+    font-size: 15px; font-weight: 700; color: {WHITE};
+    letter-spacing: 1px; margin-top: 2px;
+}}
+.p-card-pos {{
+    font-size: 10px; letter-spacing: 2px; color: {GREY};
+    text-transform: uppercase; margin-top: 2px;
+}}
+.p-card-stat {{
+    font-size: 11px; color: {GREY}; margin-top: 10px;
+    border-top: 1px solid {GRID}; padding-top: 8px;
+}}
+.p-card-stat span {{ color: {WHITE}; font-weight: 600; }}
+.p-card-games {{
+    font-size: 10px; color: {GREY}; margin-top: 4px; letter-spacing: 1px;
+}}
+
+/* Stat chip row */
+.chip-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }}
+.chip {{
+    background: {DARK}; border: 1px solid {GRID};
+    border-radius: 4px; padding: 10px 14px; text-align: center; min-width: 80px;
+}}
+.chip-label {{ font-size: 9px; letter-spacing: 2px; color: {GREY}; text-transform: uppercase; }}
+.chip-val {{
+    font-family: 'Bebas Neue', sans-serif;
+    font-size: 26px; color: {WHITE}; line-height: 1; margin-top: 2px;
+}}
+.chip-val-gold {{ color: {GOLD}; }}
+.chip-sub {{ font-size: 10px; color: {GREY}; margin-top: 2px; }}
+
+/* Rating input area */
+.rating-panel {{
+    background: {DARK}; border: 1px solid {GRID};
+    border-radius: 6px; padding: 20px 24px; margin-bottom: 16px;
+}}
+
+/* Back button */
+.stButton > button {{
+    background: {DARK} !important; color: {WHITE} !important;
+    border: 1px solid {GRID} !important; border-radius: 4px !important;
+    font-weight: 600 !important; letter-spacing: 1px;
+}}
+.stButton > button:hover {{ border-color: {GOLD} !important; color: {GOLD} !important; }}
+
+[data-testid="stSelectbox"] > div > div {{
+    background: {DARK} !important; border-color: {GRID} !important; color: {WHITE} !important;
+}}
+[data-testid="stNumberInput"] input {{
+    background: {DARK} !important; border-color: {GRID} !important; color: {WHITE} !important;
+}}
+[data-baseweb="tab"] {{ font-weight: 600; letter-spacing: 1px; }}
+#MainMenu, footer, header {{ visibility: hidden; }}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ─── Chart helper ─────────────────────────────────────────────────────────────
+def make_fig(height=260):
+    fig = go.Figure()
+    fig.update_layout(
+        paper_bgcolor=DARK, plot_bgcolor=DARK,
+        font=dict(family="Barlow", color=GREY, size=11),
+        margin=dict(l=12, r=16, t=56, b=40),
+        height=height,
+        xaxis=dict(gridcolor=GRID, showgrid=True, zeroline=False,
+                   tickfont=dict(size=10), tickangle=-20),
+        yaxis=dict(gridcolor=GRID, showgrid=True, zeroline=False,
+                   tickfont=dict(size=10)),
+        showlegend=True,
+        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(size=10), orientation="h",
+                    yanchor="top", y=1.18, xanchor="left", x=0),
+    )
+    return fig
+
+
+# ─── Load data ────────────────────────────────────────────────────────────────
+raw_games  = load_json(GAMES_FILE, [])
+roster     = load_json(ROSTER_FILE, [])
+ratings_db = load_json(RATINGS_FILE, {})
+
+st.markdown('<p class="page-title">PLAYER TRACKER</p>', unsafe_allow_html=True)
+st.markdown('<p class="page-sub">Newcastle Eagles U14 · Individual Development</p>', unsafe_allow_html=True)
+
+if not roster:
+    st.warning("No players in roster yet. Add players in the Box Score tracker first.")
+    st.stop()
+
+if not raw_games:
+    st.info("No games recorded yet. Save a game in the Box Score tracker first.")
+    st.stop()
+
+# ─── Build per-player game logs ───────────────────────────────────────────────
+def build_player_log(player_name):
+    """Return list of dicts, one per game the player appeared in."""
+    rows = []
+    for i, g in enumerate(raw_games):
+        pdata = g.get("players", {}).get(player_name)
+        if not pdata:
+            continue
+        t     = pdata.get("totals", {})
+        adv   = calc_advanced(
+            t,
+            team_pts  = g.get("pts_for", 0),
+            team_poss = g.get("possessions", 1) or 1,
+            mins_played = g.get("minutes", 40) or 40,
+        )
+        rating = ratings_db.get(player_name, {}).get(str(i), {})
+        rows.append({
+            "game_idx": i,
+            "game_label": f"G{i+1} {g['opponent'][:8]}",
+            "date": g["date"],
+            "opponent": g["opponent"],
+            "result": "W" if g["pts_for"] > g["pts_against"] else "L",
+            **adv,
+            "effort":    rating.get("effort", None),
+            "behaviour": rating.get("behaviour", None),
+            "coach_note": rating.get("note", ""),
+        })
+    return rows
+
+
+# ─── Session state: which player is selected ─────────────────────────────────
+if "selected_player" not in st.session_state:
+    st.session_state.selected_player = None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  OVERVIEW GRID
+# ══════════════════════════════════════════════════════════════════════════════
+if st.session_state.selected_player is None:
+
+    st.markdown('<p class="sec">SQUAD OVERVIEW</p>', unsafe_allow_html=True)
+    st.caption("Select a player to view their full profile and progression.")
+
+    cols = st.columns(4, gap="medium")
+
+    for i, player in enumerate(sorted(roster, key=lambda p: p.get("number", 0))):
+        name = player["name"]
+        num  = player.get("number", "—")
+        pos  = player.get("position", "—")
+        log  = build_player_log(name)
+
+        if log:
+            df_log   = pd.DataFrame(log)
+            avg_pts  = df_log["PTS"].mean()
+            avg_reb  = df_log["REB"].mean()
+            avg_ast  = df_log["AST"].mean()
+            avg_eff  = df_log["EFF"].mean()
+            avg_ts   = df_log["TS_PCT"].mean()
+            games_played = len(df_log)
+            avg_effort = df_log["effort"].dropna().mean()
+            effort_str = f"{avg_effort:.1f}/10" if not pd.isna(avg_effort) else "—"
+        else:
+            avg_pts = avg_reb = avg_ast = avg_eff = avg_ts = 0
+            games_played = 0
+            effort_str = "—"
+
+        with cols[i % 4]:
+            st.markdown(f"""
+            <div class="p-card">
+                <div class="p-card-num">#{num}</div>
+                <div class="p-card-name">{name.upper()}</div>
+                <div class="p-card-pos">{pos}</div>
+                <div class="p-card-stat">
+                    <span>{avg_pts:.1f}</span> PTS &nbsp;·&nbsp;
+                    <span>{avg_reb:.1f}</span> REB &nbsp;·&nbsp;
+                    <span>{avg_ast:.1f}</span> AST
+                    <br>EFF <span>{avg_eff:.1f}</span> &nbsp;·&nbsp;
+                    TS% <span>{avg_ts:.1f}%</span>
+                    <br>Effort avg <span>{effort_str}</span>
+                </div>
+                <div class="p-card-games">{games_played} game{'s' if games_played != 1 else ''} recorded</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            if st.button(f"View {name}", key=f"btn_{name}", use_container_width=True):
+                st.session_state.selected_player = name
+                st.rerun()
+
+        if (i + 1) % 4 == 0 and i + 1 < len(roster):
+            cols = st.columns(4, gap="medium")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PLAYER PROFILE VIEW
+# ══════════════════════════════════════════════════════════════════════════════
+else:
+    name   = st.session_state.selected_player
+    player = next((p for p in roster if p["name"] == name), {})
+    log    = build_player_log(name)
+
+    if st.button("← Back to squad"):
+        st.session_state.selected_player = None
+        st.rerun()
+
+    st.markdown(f"""
+    <div style="display:flex; align-items:baseline; gap:16px; margin-bottom:4px;">
+        <span style="font-family:'Bebas Neue',sans-serif;font-size:52px;color:{GOLD};letter-spacing:4px;line-height:1;">
+            #{player.get('number','—')}
+        </span>
+        <span style="font-family:'Bebas Neue',sans-serif;font-size:42px;color:{WHITE};letter-spacing:3px;line-height:1;">
+            {name.upper()}
+        </span>
+        <span style="font-size:13px;color:{GREY};letter-spacing:2px;text-transform:uppercase;align-self:center;">
+            {player.get('position','—')}
+        </span>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if not log:
+        st.info("No game data recorded for this player yet.")
+    else:
+        df = pd.DataFrame(log)
+        labels = df["game_label"].tolist()
+        n_games = len(df)
+
+        # ── Season averages chips ────────────────────────────────────────────
+        st.markdown('<p class="sec">SEASON AVERAGES</p>', unsafe_allow_html=True)
+
+        avg_stats = [
+            ("PTS",    df["PTS"].mean(),    "per game"),
+            ("REB",    df["REB"].mean(),    "per game"),
+            ("AST",    df["AST"].mean(),    "per game"),
+            ("TO",     df["TO"].mean(),     "per game"),
+            ("STL",    df["STL"].mean(),    "per game"),
+            ("BLK",    df["BLK"].mean(),    "per game"),
+            ("EFF",    df["EFF"].mean(),    "efficiency"),
+            ("TS%",    df["TS_PCT"].mean(), "true shooting"),
+            ("USAGE%", df["USAGE"].mean(),  "usage rate"),
+            ("STOCK",  df["STOCK"].mean(),  "STL+BLK"),
+        ]
+        ast_to_vals = df["AST_TO"].dropna()
+        avg_ast_to = ast_to_vals.mean() if len(ast_to_vals) else 0
+        avg_stats.append(("AST/TO", avg_ast_to, "ratio"))
+
+        chip_html = '<div class="chip-row">'
+        for label, val, sub in avg_stats:
+            fmt = f"{val:.1f}" if label not in ["TS%", "USAGE%"] else f"{val:.1f}%"
+            if label == "AST/TO":
+                fmt = f"{val:.2f}"
+            chip_html += f"""
+            <div class="chip">
+                <div class="chip-label">{label}</div>
+                <div class="chip-val chip-val-gold">{fmt}</div>
+                <div class="chip-sub">{sub}</div>
+            </div>"""
+        chip_html += "</div>"
+        st.markdown(chip_html, unsafe_allow_html=True)
+
+        # Per-36 chips
+        st.markdown('<p class="sec">PER 36 MINUTES</p>', unsafe_allow_html=True)
+        per36 = [
+            ("PTS/36", df["PTS_36"].mean()),
+            ("REB/36", df["REB_36"].mean()),
+            ("AST/36", df["AST_36"].mean()),
+            ("STL/36", df["STL_36"].mean()),
+            ("BLK/36", df["BLK_36"].mean()),
+            ("TO/36",  df["TO_36"].mean()),
+        ]
+        chip36 = '<div class="chip-row">'
+        for label, val in per36:
+            chip36 += f"""
+            <div class="chip">
+                <div class="chip-label">{label}</div>
+                <div class="chip-val">{val:.1f}</div>
+            </div>"""
+        chip36 += "</div>"
+        st.markdown(chip36, unsafe_allow_html=True)
+
+        st.markdown("---")
+
+        # ── Tabs: Progression | Effort & Behaviour | Game Log ────────────────
+        tab_prog, tab_rating, tab_log = st.tabs([
+            "📈  Game-by-Game Progression",
+            "⭐  Effort & Behaviour",
+            "📋  Full Game Log",
+        ])
+
+        # ── PROGRESSION TAB ──────────────────────────────────────────────────
+        with tab_prog:
+
+            r1c1, r1c2 = st.columns(2, gap="medium")
+
+            with r1c1:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="Scoring", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Scatter(x=labels, y=df["PTS"], name="PTS",
+                    line=dict(color=GOLD, width=2.5), mode="lines+markers",
+                    marker=dict(size=8)))
+                fig.add_trace(go.Scatter(x=labels, y=df["PTS_36"], name="PTS/36",
+                    line=dict(color=GOLD_DIM if False else "#a87200", width=1.5, dash="dot"),
+                    mode="lines+markers", marker=dict(size=6)))
+                avg = df["PTS"].mean()
+                fig.add_hline(y=avg, line=dict(color=GREY, dash="dash", width=1),
+                              annotation_text=f"avg {avg:.1f}",
+                              annotation_font_color=GREY, annotation_font_size=10)
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+            with r1c2:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="Rebounds", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Bar(x=labels, y=df["REB_OFF"], name="Off REB",
+                    marker_color=GOLD, opacity=0.85))
+                fig.add_trace(go.Bar(x=labels, y=df["REB_DEF"], name="Def REB",
+                    marker_color=BLUE, opacity=0.85))
+                fig.update_layout(barmode="stack")
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+            r2c1, r2c2 = st.columns(2, gap="medium")
+
+            with r2c1:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="Playmaking — AST & TO", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Scatter(x=labels, y=df["AST"], name="AST",
+                    line=dict(color=GREEN, width=2.5), mode="lines+markers", marker=dict(size=8)))
+                fig.add_trace(go.Scatter(x=labels, y=df["TO"], name="TO",
+                    line=dict(color=RED, width=2, dash="dot"), mode="lines+markers",
+                    marker=dict(size=6)))
+                ast_to_clean = df["AST_TO"].fillna(0)
+                fig.add_trace(go.Scatter(x=labels, y=ast_to_clean, name="AST/TO",
+                    line=dict(color=TEAL, width=1.5, dash="dash"), mode="lines+markers",
+                    marker=dict(size=5), yaxis="y2"))
+                fig.update_layout(
+                    yaxis2=dict(overlaying="y", side="right", showgrid=False,
+                                tickfont=dict(size=9), title="AST/TO",
+                                gridcolor=GRID, zeroline=False))
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+            with r2c2:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="True Shooting % & Usage", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Scatter(x=labels, y=df["TS_PCT"], name="TS%",
+                    line=dict(color=PURPLE, width=2.5), mode="lines+markers",
+                    marker=dict(size=8),
+                    fill="tozeroy", fillcolor="rgba(155,109,255,0.07)"))
+                fig.add_trace(go.Scatter(x=labels, y=df["USAGE"], name="Usage%",
+                    line=dict(color=TEAL, width=1.5, dash="dot"), mode="lines+markers",
+                    marker=dict(size=6)))
+                fig.add_hline(y=50, line=dict(color=GREY, dash="dash", width=1),
+                              annotation_text="50% TS baseline",
+                              annotation_font_color=GREY, annotation_font_size=10)
+                fig.update_layout(yaxis=dict(range=[0, 110], ticksuffix="%"))
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+            r3c1, r3c2 = st.columns(2, gap="medium")
+
+            with r3c1:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="Defensive Impact — STL & BLK", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Bar(x=labels, y=df["STL"], name="Steals",
+                    marker_color=GREEN, opacity=0.85))
+                fig.add_trace(go.Bar(x=labels, y=df["BLK"], name="Blocks",
+                    marker_color=BLUE, opacity=0.85))
+                fig.update_layout(barmode="group")
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+            with r3c2:
+                fig = make_fig()
+                fig.update_layout(title=dict(text="Overall Efficiency", font=dict(
+                    family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                eff_colors = [GREEN if v >= 0 else RED for v in df["EFF"]]
+                fig.add_trace(go.Bar(x=labels, y=df["EFF"], name="EFF",
+                    marker_color=eff_colors, opacity=0.9,
+                    text=[str(int(v)) for v in df["EFF"]],
+                    textposition="outside", textfont=dict(size=10, color=GREY)))
+                fig.add_hline(y=0, line=dict(color=GREY, width=1))
+                avg_eff = df["EFF"].mean()
+                fig.add_hline(y=avg_eff, line=dict(color=GOLD, dash="dash", width=1),
+                              annotation_text=f"avg {avg_eff:.1f}",
+                              annotation_font_color=GOLD, annotation_font_size=10)
+                fig.update_layout(showlegend=False)
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+        # ── EFFORT & BEHAVIOUR TAB ────────────────────────────────────────────
+        with tab_rating:
+            st.markdown('<p class="sec">LOG RATINGS PER GAME</p>', unsafe_allow_html=True)
+            st.caption("Rate effort and behaviour for each game. Saved instantly.")
+
+            if name not in ratings_db:
+                ratings_db[name] = {}
+
+            for row in log:
+                gi    = row["game_idx"]
+                glabel = f"G{gi+1} · {row['date']} · vs {row['opponent']} ({row['result']})"
+                existing = ratings_db[name].get(str(gi), {})
+
+                with st.expander(glabel, expanded=False):
+                    rc1, rc2 = st.columns(2, gap="medium")
+                    with rc1:
+                        effort = st.slider("Effort", 1, 10,
+                            value=existing.get("effort", 5),
+                            key=f"effort_{name}_{gi}")
+                    with rc2:
+                        behaviour = st.slider("Behaviour", 1, 10,
+                            value=existing.get("behaviour", 5),
+                            key=f"beh_{name}_{gi}")
+
+                    note = st.text_area("Coach note for this game",
+                        value=existing.get("note", ""),
+                        placeholder="e.g. Great energy in Q3, needs to communicate on defence…",
+                        height=70, key=f"note_{name}_{gi}")
+
+                    if st.button("Save rating", key=f"save_{name}_{gi}"):
+                        ratings_db[name][str(gi)] = {
+                            "effort": effort, "behaviour": behaviour, "note": note
+                        }
+                        save_json(RATINGS_FILE, ratings_db)
+                        st.success("Saved.")
+
+            # Effort & behaviour trend chart
+            rated_rows = [r for r in log if r["effort"] is not None]
+            if len(rated_rows) >= 2:
+                st.markdown("---")
+                st.markdown('<p class="sec">EFFORT & BEHAVIOUR TREND</p>', unsafe_allow_html=True)
+                rd = pd.DataFrame(rated_rows)
+                fig = make_fig(height=250)
+                fig.update_layout(title=dict(text="Ratings over time (1–10)",
+                    font=dict(family="Bebas Neue", size=15, color=WHITE), x=0,
+                    y=1.0, yanchor="bottom", pad=dict(b=8)))
+                fig.add_trace(go.Scatter(x=rd["game_label"], y=rd["effort"],
+                    name="Effort", line=dict(color=GOLD, width=2.5),
+                    mode="lines+markers", marker=dict(size=8)))
+                fig.add_trace(go.Scatter(x=rd["game_label"], y=rd["behaviour"],
+                    name="Behaviour", line=dict(color=TEAL, width=2),
+                    mode="lines+markers", marker=dict(size=7)))
+                fig.update_layout(yaxis=dict(range=[0, 11]))
+                fig.add_hline(y=7, line=dict(color=GREY, dash="dash", width=1),
+                              annotation_text="target 7", annotation_font_color=GREY,
+                              annotation_font_size=10)
+                st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+        # ── GAME LOG TAB ──────────────────────────────────────────────────────
+        with tab_log:
+            st.markdown('<p class="sec">FULL GAME LOG</p>', unsafe_allow_html=True)
+
+            log_rows = []
+            for r in log:
+                ast_to_disp = f"{r['AST_TO']:.2f}" if r["AST_TO"] is not None else "∞"
+                log_rows.append({
+                    "Game":    r["game_label"],
+                    "Date":    r["date"],
+                    "vs":      r["opponent"],
+                    "W/L":     r["result"],
+                    "MIN":     r["MIN"],
+                    "PTS":     r["PTS"],
+                    "REB":     r["REB"],
+                    "AST":     r["AST"],
+                    "TO":      r["TO"],
+                    "STL":     r["STL"],
+                    "BLK":     r["BLK"],
+                    "PF":      r["PF"],
+                    "FGA":     r["FGA"],
+                    "FTA":     r["FTA"],
+                    "TS%":     f"{r['TS_PCT']}%",
+                    "EFF":     r["EFF"],
+                    "AST/TO":  ast_to_disp,
+                    "Usage%":  f"{r['USAGE']}%",
+                    "Stock":   r["STOCK"],
+                    "Effort":  r["effort"] if r["effort"] is not None else "—",
+                    "Beh.":    r["behaviour"] if r["behaviour"] is not None else "—",
+                })
+
+            st.dataframe(pd.DataFrame(log_rows), hide_index=True, use_container_width=True, height=400)
+
+            # Season bests
+            st.markdown("---")
+            st.markdown('<p class="sec">SEASON BESTS</p>', unsafe_allow_html=True)
+            sb_cols = st.columns(5, gap="medium")
+            bests = [
+                ("Best PTS",  df.loc[df["PTS"].idxmax(), "PTS"],   df.loc[df["PTS"].idxmax(), "game_label"]),
+                ("Best REB",  df.loc[df["REB"].idxmax(), "REB"],   df.loc[df["REB"].idxmax(), "game_label"]),
+                ("Best AST",  df.loc[df["AST"].idxmax(), "AST"],   df.loc[df["AST"].idxmax(), "game_label"]),
+                ("Best EFF",  df.loc[df["EFF"].idxmax(), "EFF"],   df.loc[df["EFF"].idxmax(), "game_label"]),
+                ("Best TS%",  df.loc[df["TS_PCT"].idxmax(), "TS_PCT"], df.loc[df["TS_PCT"].idxmax(), "game_label"]),
+            ]
+            for col, (label, val, game) in zip(sb_cols, bests):
+                with col:
+                    fmt = f"{val:.1f}%" if "TS" in label else str(int(val))
+                    st.markdown(f"""
+                    <div class="chip" style="min-width:0; width:100%;">
+                        <div class="chip-label">{label}</div>
+                        <div class="chip-val chip-val-gold">{fmt}</div>
+                        <div class="chip-sub">{game}</div>
+                    </div>""", unsafe_allow_html=True)
